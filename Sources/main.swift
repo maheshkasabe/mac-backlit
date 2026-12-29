@@ -213,7 +213,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private func buildUI() {
         guard let content = window?.contentView else { return }
 
-        let shortcut = NSTextField(labelWithString: "Shortcut: hold Caps Lock and press Space")
+        let shortcut = NSTextField(labelWithString: "Hold Caps Lock, then press Space to toggle")
         shortcut.font = .systemFont(ofSize: 12)
         shortcut.textColor = .secondaryLabelColor
 
@@ -222,7 +222,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         brightnessLabel.alignment = .right
         brightnessLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
 
-        let hint = NSTextField(wrappingLabelWithString: "These settings are saved. Caps Lock + Space toggles the keyboard light.")
+        let hint = NSTextField(wrappingLabelWithString: "Caps Lock can already be held down. Press Space to turn the light on or off. To open Settings later, open MacBacklit again.")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
 
@@ -346,6 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastCapsLockState = CapsLock.isOn()
     private var capsLockHeld = false
     private var lastCapsLockPress = Date.distantPast
+    private var lastToggleAt = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -374,6 +375,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Settings.showMenuBarIcon = true
             applyMenuBarVisibility()
         }
+        if !Self.launchedByLoginAgent {
+            showSettings()
+        }
         Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             if self.eventTap == nil {
@@ -390,7 +394,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showSettings()
         return false
+    }
+
+    private static var launchedByLoginAgent: Bool {
+        ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "com.mahesh.macbacklit"
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -443,11 +452,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return Unmanaged.passUnretained(event)
         }
 
-        if type == .keyDown, isSpace, isCapsLockShortcutActive, !isRepeat {
+        if type == .keyDown, isSpace, isCapsLockHeldNow, !isRepeat {
             swallowedSpace = true
-            if !usedShortcut {
-                usedShortcut = true
-                logStatus("shortcut toggle")
+            usedShortcut = true
+            if Date().timeIntervalSince(lastToggleAt) > 0.25 {
+                lastToggleAt = Date()
                 toggle()
             }
             return nil
@@ -462,20 +471,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return Unmanaged.passUnretained(event)
     }
 
-    private var isCapsLockShortcutActive: Bool {
-        capsLockHeld
-            || capsLockMonitor.isHeld
-            || Date().timeIntervalSince(lastCapsLockPress) < 0.6
+    private var isCapsLockHeldNow: Bool {
+        capsLockMonitor.isHeld
+            || capsLockHeld
+            || Date().timeIntervalSince(lastCapsLockPress) < 1.2
     }
 
     private func noteCapsLockEvent() {
         lastCapsLockPress = Date()
-        if capsLockHeld, !capsLockMonitor.isHeld {
-            endCapsLockHold()
-            return
-        }
         beginCapsLockHold()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self, !self.capsLockMonitor.isHeld else { return }
             self.endCapsLockHold()
         }
@@ -600,15 +605,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func toggle() {
         guard let backlight else { return }
-        backlight.disableAutoBrightness()
-
         if backlight.brightness > onThreshold {
-            backlight.setBrightness(0)
-            logStatus("toggle off")
+            turnOff()
         } else {
-            backlight.setBrightness(max(Settings.brightnessLevel, 0.01))
-            logStatus("toggle on \(Settings.brightnessPercent)%")
+            turnOn()
         }
+    }
+
+    private func turnOn() {
+        guard let backlight else { return }
+        backlight.disableAutoBrightness()
+        backlight.setBrightness(max(Settings.brightnessLevel, 0.01))
+        logStatus("light on \(Settings.brightnessPercent)%")
+        refreshMenu()
+    }
+
+    private func turnOff() {
+        guard let backlight else { return }
+        backlight.disableAutoBrightness()
+        backlight.setBrightness(0)
+        logStatus("light off")
         refreshMenu()
     }
 
@@ -666,6 +682,12 @@ let bundleID = Bundle.main.bundleIdentifier ?? "com.mahesh.macbacklit"
 let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
     .filter { $0.processIdentifier != getpid() }
 if !others.isEmpty {
+    DistributedNotificationCenter.default().postNotificationName(
+        NSNotification.Name(showSettingsNote),
+        object: nil,
+        userInfo: nil,
+        deliverImmediately: true
+    )
     exit(0)
 }
 
